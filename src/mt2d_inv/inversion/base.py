@@ -455,6 +455,7 @@ class MT2DInverter(
                     update_interval: int = 10,   # Update interval
                     warmup_epochs: int = 10,
                     alpha: float = 0.5,        
+                    lambda_min: float = 1e-4,
                     use_ot_weights: bool = True,  # 3dot only: noise-based marginal weights; 6dot ignores (uniform)
                     use_depth_weights: bool = True,  # Whether roughness uses depth weighting
                     depth_beta: float = 0.3,
@@ -483,6 +484,7 @@ class MT2DInverter(
             mode: Inversion mode ('3dot' / '6dot' / 'mse')
             progress_interval: Logging interval
             current_lambda: Initial regularization weight lambda
+            lambda_min: Lower bound for the adaptive lambda (default 1e-4; previously fixed at 1e-6)
             alpha_x: Weight for horizontal roughness term in model regularization (default 1.0).
                 Note the naming: "x" here means the horizontal profile direction, which
                 elsewhere in this class (yn, dy, ny, stations) is called "y" - alpha_x
@@ -901,7 +903,7 @@ class MT2DInverter(
                         loss_model,
                         current_lambda,
                         alpha=alpha,
-                        lambda_min=1e-6,
+                        lambda_min=lambda_min,
                         bl=bl,
                         return_gradients=True,
                         retain_graph=False,

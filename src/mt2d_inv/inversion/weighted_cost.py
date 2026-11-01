@@ -1,9 +1,14 @@
 """Weighted Sinkhorn OT cost for 2D inversion.
 
-``make_weighted_cost_fn`` builds a per-point-weighted OT cost, used by
-``MT2DInverterWeightedCost`` to initialize the Sinkhorn OT loss. This module also
-provides ``compute_w_d_per_point_from_noise`` to derive per-point weights from
-observation noise.
+``make_weighted_cost_fn`` builds the weighted OT ground cost used by
+``MT2DInverterWeightedCost`` to initialize the Sinkhorn OT loss.
+
+Changes (2026-10-18):
+
+- Per-point ``w_d`` is disabled (see ``_PER_POINT_DISABLED_MSG``). Use
+  ``set_w_d_from_noise()`` for one noise-derived scalar weight per data dimension.
+- The default ``w_d`` is now ``(34.38, 1, 34.38, 1)`` instead of ``1.0``, which removes
+  the implicit phase weighting (see ``PHASE_IMPLICIT_WEIGHT``).
 """
 import torch
 import warnings
@@ -11,6 +16,20 @@ from typing import Optional, Union, List, Tuple
 
 from .base import MT2DInverter
 from .ot import _LOG_RHO_MIN, _LOG_RHO_MAX, _PHASE_NORM_DEG
+
+_PER_POINT_DISABLED_MSG = (
+    "Per-point w_d (shape (M, 4)) is disabled: per-point weights make the OT ground cost depend "
+    "on the observation point, so it is no longer a Wasserstein distance between the two "
+    "distributions and its physical meaning is unclear. Use set_w_d_from_noise() for one scalar "
+    "weight per data dimension (rhoxy, phsxy, rhoyx, phsyx)."
+)
+
+# With w_d = 1, a 1-sigma phase residual costs (8 ln10 / pi)^2 ≈ 34.38 times a 1-sigma rho
+# residual (relative impedance noise; cloud coordinates log10(rho)/8 and phi/90).
+# The default w_d multiplies the rho weights by this factor so both cost the same per sigma.
+# Phase keeps weight 1, so its balance against the (f, s) coordinates and blur is unchanged.
+PHASE_IMPLICIT_WEIGHT = 34.38
+DEFAULT_W_D = (PHASE_IMPLICIT_WEIGHT, 1.0, PHASE_IMPLICIT_WEIGHT, 1.0)
 
 
 def make_weighted_cost_fn(
@@ -24,11 +43,9 @@ def make_weighted_cost_fn(
     w_d supports:
         - scalar: same weight for all 4 data dims
         - sequence of 4: (rhoxy, phsxy, rhoyx, phsyx)
-        - torch.Tensor for per-point weights:
-            * shape (4,)                 -> same as sequence of 4
-            * shape (M, 4) or (4, M)     -> per-point weights for each dim, where M is the
-              number of valid points; both clouds must have M points in the same order.
-              The pair weight is symmetrized as 0.5 * (w_i + w_j) so that C(x, y) = C(y, x)^T.
+        - torch.Tensor of shape (4,): same as sequence of 4
+    Per-point weights (shape (M, 4) or (4, M)) are disabled, see _PER_POINT_DISABLED_MSG.
+    Per-dimension weights do not depend on the point, so C(x, y) = C(y, x)^T holds.
     """
 
     w_d_tensor: Optional[torch.Tensor] = None
@@ -44,36 +61,23 @@ def make_weighted_cost_fn(
         w_d_tensor = torch.tensor(w_d_arr, dtype=torch.float64)
 
     # Detach to ensure no autograd tracking for weights.
-    # IMPORTANT: do not force weights onto CPU, otherwise Sinkhorn iterations would
-    # repeatedly transfer a potentially large (M,4) tensor to GPU.
     w_d_tensor = w_d_tensor.detach()
 
     _w_cache = {}
 
-    def _coerce_w_d(w: torch.Tensor, n: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-        """Return weights as (K,) for per-dim weights or (n, K) for per-point weights (cached)."""
-        cache_key = (str(device), str(dtype), int(n), tuple(w.shape), int(w.ndim))
+    def _coerce_w_d(w: torch.Tensor, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        """Return per-dimension weights with shape (1, 1, 1, 4) for broadcasting (cached)."""
+        cache_key = (str(device), str(dtype), tuple(w.shape), int(w.ndim))
         cached = _w_cache.get(cache_key, None)
         if cached is not None:
             return cached
 
         w = w.to(device=device, dtype=dtype)
-        if w.ndim == 1:
-            if w.numel() != 4:
-                raise ValueError(f"w_d tensor must have 4 elements, got {w.numel()}")
-            out = w
-        elif w.ndim == 2:
-            if w.shape == (n, 4):
-                out = w
-            elif w.shape == (4, n):
-                out = w.transpose(0, 1).contiguous()
-            else:
-                raise ValueError(
-                    f"per-point w_d must be shaped (M,4) or (4,M) and match the number of points "
-                    f"in BOTH clouds; got {tuple(w.shape)} for a cloud with {n} points"
-                )
-        else:
-            raise ValueError(f"w_d tensor must be 1D or 2D, got ndim={w.ndim}")
+        if w.ndim != 1 or w.numel() != 4:
+            raise ValueError(
+                f"w_d tensor must be 1D with 4 elements, got shape {tuple(w.shape)}. {_PER_POINT_DISABLED_MSG}"
+            )
+        out = w.view(1, 1, 1, -1)
         _w_cache[cache_key] = out
         return out
 
@@ -93,18 +97,7 @@ def make_weighted_cost_fn(
             x_data = x[:, :, 2:2 + K].unsqueeze(2)      # (B, N, 1, K)
             y_data = y[:, :, 2:2 + K].unsqueeze(1)      # (B, 1, M, K)
             d = (x_data - y_data).pow(2)                # (B, N, M, K)
-            if w_d_tensor.ndim == 1:
-                # Per-dimension weights: already symmetric.
-                w = _coerce_w_d(w_d_tensor, n=M, dtype=x.dtype, device=x.device)[:K].view(1, 1, 1, K)
-            else:
-                # Per-point weights. geomloss evaluates cost(x, y), cost(y, x), cost(x, x) and
-                # cost(y, y) and assumes C_yx = C_xy^T. Indexing the weight by the column point
-                # only (w_j) breaks that symmetry, so use the symmetric mean 0.5 * (w_i + w_j).
-                # Both clouds share the same valid mask and point order, so index i in x and
-                # index j in y refer to the same (freq, station) list as the rows of w_d.
-                w_x = _coerce_w_d(w_d_tensor, n=N, dtype=x.dtype, device=x.device)[:, :K]
-                w_y = _coerce_w_d(w_d_tensor, n=M, dtype=x.dtype, device=x.device)[:, :K]
-                w = 0.5 * (w_x.view(1, N, 1, K) + w_y.view(1, 1, M, K))
+            w = _coerce_w_d(w_d_tensor, dtype=x.dtype, device=x.device)[..., :K]
             d_data = (d * w).sum(dim=-1)
 
         return (w_f * d_freq) + (w_s * d_stn) + d_data
@@ -117,13 +110,14 @@ class MT2DInverterWeightedCost(MT2DInverter):
 
     ot_options:
         w_s, w_f, w_d: weights (float or for w_d: length-4 list [w_rhoxy, w_phsxy, w_rhoyx, w_phsyx]).
+        w_d defaults to DEFAULT_W_D; pass w_d=1.0 to get the previous (phase-weighted) cost.
     """
 
     def __init__(self, **kwargs):
         ot_options = kwargs.get("ot_options") or {}
         ot_options.setdefault("w_s", 1.0)
         ot_options.setdefault("w_f", 1.0)
-        ot_options.setdefault("w_d", 1.0)
+        ot_options.setdefault("w_d", DEFAULT_W_D)
         kwargs["ot_options"] = ot_options
         super().__init__(**kwargs)
 
@@ -136,7 +130,7 @@ class MT2DInverterWeightedCost(MT2DInverter):
         backend: str,
         w_s: float = 1.0,
         w_f: float = 1.0,
-        w_d: Union[float, List[float], Tuple[float, ...], torch.Tensor] = 1.0,
+        w_d: Union[float, List[float], Tuple[float, ...], torch.Tensor] = DEFAULT_W_D,
         **kwargs,
     ):
         """Init Sinkhorn with custom weighted cost."""
@@ -176,9 +170,11 @@ class MT2DInverterWeightedCost(MT2DInverter):
 
         Returns:
             - tuple(4,) of floats for scalar/list/tuple
-            - torch.Tensor unchanged for per-point weights
+            - torch.Tensor of shape (4,) unchanged
         """
         if torch.is_tensor(w_d):
+            if w_d.ndim != 1:
+                raise ValueError(_PER_POINT_DISABLED_MSG)
             return w_d
         if isinstance(w_d, (list, tuple)):
             w = tuple(float(x) for x in w_d)
@@ -240,97 +236,56 @@ class MT2DInverterWeightedCost(MT2DInverter):
     def _prepare_6d_ot_cloud(self, pred_dict, obs_dict):
         return self._prepare_6d_ot_cloud_pred(pred_dict), self._prepare_6d_ot_cloud_obs(obs_dict)
 
-    def compute_w_d_per_point_from_noise(
-        self,
-        # First entry point for manual data-dimension rebalancing in 6D OT.
-        # - scalar: global multiplier for all four data dimensions
-        # - length-4: per-dimension multipliers [rhoxy, phsxy, rhoyx, phsyx]
-        w_d_scale: Union[float, List[float], Tuple[float, ...]] = 1.0,
-        normalize: str = "mean",
-        eps: float = 1e-12,
-    ) -> torch.Tensor:
-        """Compute per-observation-point w_d from propagated noise std.
 
-        Weight rule (per point, per dim): w = 1 / sigma_norm^2.
-        - rhoxy/rhoyx: data_noise_std stores std of log10(rho); convert to normalized cloud units by /8.
-        - phsxy/phsyx: data_noise_std stores std of (phi/90), already in normalized cloud units.
+    def compute_w_d_per_point_from_noise(self, *args, **kwargs):
+        raise NotImplementedError(_PER_POINT_DISABLED_MSG)
 
-        Mode weights are applied consistently with the original 6D /sigma scheme:
-            sigma_eff = sigma_norm / mode_weight  ->  w ∝ mode_weight^2 / sigma_norm^2
+    def update_ot_w_d_per_point_from_noise(self, *args, **kwargs):
+        raise NotImplementedError(_PER_POINT_DISABLED_MSG)
 
-        Args:
-            w_d_scale: overall scaling (scalar or 4-seq) applied AFTER normalization.
-            normalize: 'mean' | 'none'
-                - mean: normalize each dim so mean(w)=1, then multiply by w_d_scale
-                - none: no normalization; directly use 1/sigma^2, then multiply by w_d_scale
-        Returns:
-            Tensor of shape (M, 4) on self.device, where M=n_freq*n_station.
+    def compute_w_d_from_noise(self, ref_key: str = "rhoxy") -> Tuple[float, float, float, float]:
+        """Per-dimension scalar w_d that puts rho and phase on the same noise scale.
+
+        w_k = (sigma_ref / sigma_k)^2, where sigma_k is the median effective noise std of
+        component k in point-cloud units (noise-floor clipped, NaN points excluded) and
+        sigma_ref is that of ``ref_key`` (so w_d[ref_key] = 1). A 1-sigma residual then costs
+        the same in every data dimension, so rho and phase steer the gradient direction with
+        equal weight per sigma. Only one scalar per dimension: no per-frequency/per-point split.
+
+        For relative impedance noise above the floors the result is
+        (1, (pi / (8 ln 10))^2, 1, (pi / (8 ln 10))^2) ≈ (1, 0.029, 1, 0.029),
+        independent of the noise level.
         """
-        if not hasattr(self, "data_noise_std"):
-            raise RuntimeError("data_noise_std not found. Call load_obs_data/create_synthetic_data first.")
+        keys = ("rhoxy", "phsxy", "rhoyx", "phsyx")
+        med = {}
+        for k in keys:
+            s = self.get_effective_cloud_noise_std(k)
+            if s is None:
+                raise RuntimeError(f"Missing data_noise_std[{k!r}]. Call create_synthetic_data/load_obs_data first.")
+            valid = ~torch.isnan(self.obs_data[k])
+            med[k] = float(torch.median(s[valid]))
+        ref = med[ref_key]
+        return tuple((ref / med[k]) ** 2 for k in keys)
 
-        sigma_min = float(self.ot_config.get("sigma_min", 0.03))
-        te_w = float(getattr(self, "te_weight", 1.0))
-        tm_w = float(getattr(self, "tm_weight", 1.0))
-
-        def get_sigma_norm(key: str, mode_weight: float) -> torch.Tensor:
-            # Use the same noise-floor-clipped std-dev as OT weights/cost.
-            t = self.get_effective_cloud_noise_std(key, eps=eps)
-            if t is None:
-                raise RuntimeError(f"Missing data_noise_std[{key!r}].")
-            s = t.to(self.device, dtype=torch.float64)
-            # Mode weights: sigma_eff = sigma / mode_weight -> w ∝ mode_weight^2 / sigma^2
-            s = s / max(mode_weight, eps)
-            return torch.clamp(s, min=sigma_min)
-
-        sig_rhoxy = get_sigma_norm("rhoxy", te_w)
-        sig_phsxy = get_sigma_norm("phsxy", te_w)
-        sig_rhoyx = get_sigma_norm("rhoyx", tm_w)
-        sig_phsyx = get_sigma_norm("phsyx", tm_w)
-        # Component balancing is implemented here:
-        # - TE/TM balance via te_w/tm_w (different mode_weight for xy vs yx branches)
-        # - rho/phs balance via independent sigma fields and optional 4-vector w_d_scale below
-
-        # sig_* already clamped to sigma_min (0.03), so denominator >= 0.0009
-        w_rhoxy = 1.0 / (sig_rhoxy ** 2)
-        w_phsxy = 1.0 / (sig_phsxy ** 2)
-        w_rhoyx = 1.0 / (sig_rhoyx ** 2)
-        w_phsyx = 1.0 / (sig_phsyx ** 2)
-
-        # Flatten in the same order as point clouds: (n_freq, n_station) -> (M,)
-        w = torch.stack(
-            [w_rhoxy.reshape(-1), w_phsxy.reshape(-1), w_rhoyx.reshape(-1), w_phsyx.reshape(-1)],
-            dim=1,
-        )
-        # Keep only valid points, then normalize so returned w has mean(w, dim=0)=1 (all four components)
-        valid_mask = self._get_6d_valid_mask()
-        w = w[valid_mask]
-
-        if normalize not in ("mean", "none"):
-            raise ValueError(f"normalize must be 'mean' or 'none', got {normalize!r}")
-        if normalize == "mean":
-            mean = w.mean(dim=0).clamp(min=1e-12)
-            w = w / mean
-
-        if isinstance(w_d_scale, (list, tuple)):
-            if len(w_d_scale) != 4:
-                raise ValueError("w_d_scale must be scalar or length-4")
-            scale_vec = torch.tensor([float(x) for x in w_d_scale], device=self.device, dtype=torch.float64)
-        else:
-            scale_vec = torch.full((4,), float(w_d_scale), device=self.device, dtype=torch.float64)
-        w = w * scale_vec.view(1, 4)
-        return w
-
-    def update_ot_w_d_per_point_from_noise(
+    def set_w_d_from_noise(
         self,
+        ref_key: str = "rhoxy",
         w_d_scale: Union[float, List[float], Tuple[float, ...]] = 1.0,
-        normalize: str = "mean",
-    ) -> torch.Tensor:
-        """Convenience: compute per-point w_d from noise and re-init sinkhorn."""
-        w_d_point = self.compute_w_d_per_point_from_noise(w_d_scale=w_d_scale, normalize=normalize)
-        self.ot_config["w_d"] = w_d_point
+    ) -> Tuple[float, float, float, float]:
+        """Set ot_config['w_d'] = compute_w_d_from_noise() * w_d_scale and re-init Sinkhorn.
+
+        ``w_d_scale`` (scalar or length 4, [rhoxy, phsxy, rhoyx, phsyx]) is an optional manual
+        multiplier applied on top, e.g. to emphasise one mode.
+        """
+        w = self.compute_w_d_from_noise(ref_key=ref_key)
+        scale = [float(x) for x in w_d_scale] if isinstance(w_d_scale, (list, tuple)) else [float(w_d_scale)] * 4
+        if len(scale) != 4:
+            raise ValueError("w_d_scale must be scalar or length-4")
+        w_d = tuple(wi * si for wi, si in zip(w, scale))
+        self.ot_config["w_d"] = w_d
         self._init_sinkhorn(**self.ot_config)
-        return w_d_point
+        print(f"✓ w_d from noise (ref={ref_key}): " + ", ".join(f"{x:.4g}" for x in w_d))
+        return w_d
 
     def print_ot_dimension_contributions(self, mode: str = "6dot"):
         """Print per-dimension contributions for OT diagnostic.
