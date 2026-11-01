@@ -693,10 +693,10 @@ class MT2DTrueModels:
         overburden_thickness_m: float = 500.0,
         rho_dome: float = 1000.0,
         dome_center_y_m: float = -2500.0,
-        dome_top_m: float = 300.0,
+        dome_top_m: float = 800.0,
         dome_bottom_m: float = 2000.0,
         dome_top_half_width_m: float = 1000.0,
-        dome_base_half_width_m: float = 1500.0,
+        dome_base_half_width_m: float = 1000.0,
         rho_conductor: float = 10.0,
         conductor_center_y_m: float = 2500.0,
         conductor_half_width_m: float = 1000.0,
@@ -715,11 +715,16 @@ class MT2DTrueModels:
 
         - Host: ``rho_host`` = 100 Ω·m half-space.
         - Conductive overburden: ``rho_overburden`` = 10 Ω·m, ``0 <= z < 500 m``.
-        - Resistive dome: ``rho_dome`` = 1000 Ω·m, trapezoid centred at
-          ``y = -2.5 km``; top at 300 m (it pierces the overburden, which thins
-          to 300 m above it), top width 2 km, base width 3 km at 2 km depth.
+        - Resistive body: ``rho_dome`` = 1000 Ω·m, ``|y + 2.5 km| <= 1 km``,
+          ``800 m <= z <= 2000 m``; the mirror image of the conductive block,
+          separated from the cover by 300 m of host.
         - Conductive block: ``rho_conductor`` = 10 Ω·m, ``|y - 2.5 km| <= 1 km``,
           ``800 m <= z <= 2000 m`` (beneath the cover).
+
+        The dome is a trapezoid in general: set ``dome_base_half_width_m`` larger
+        than ``dome_top_half_width_m`` to widen it with depth. The previous default
+        (top 300 m piercing the cover, half widths 1000 / 1500 m) is recovered with
+        ``dome_top_m=300, dome_base_half_width_m=1500``.
 
         Suggested survey: frequencies 1e-3 to 1e3 Hz (4–6 per decade) and
         station spacing 200–500 m over about ±6 km.
