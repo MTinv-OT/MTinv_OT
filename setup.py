@@ -11,7 +11,7 @@ def read_long_description() -> str:
 		readme = ROOT / name
 		if readme.is_file():
 			return readme.read_text(encoding="utf-8")
-	return "MTinv_OT: Magnetotelluric 1D inversion and 2D forward modeling toolbox."
+	return "MTinv_OT: Magnetotelluric 1D and 2D modeling and inversion toolbox."
 
 
 def read_version() -> str:
@@ -28,7 +28,7 @@ def read_version() -> str:
 setup(
 	name="mtinv-ot",
 	version=read_version(),
-	description="Magnetotelluric 1D inversion with OT and 2D FD forward modeling.",
+	description="1D and 2D magnetotelluric modeling and inversion with optimal transport.",
 	long_description=read_long_description(),
 	long_description_content_type="text/markdown",
 	author="Xinran Liu, Xuanzhang Chen, Bo Yang, Ziyu Tang",
@@ -44,11 +44,13 @@ setup(
 		"matplotlib",
 		"scikit-image",
 		"pandas",
-		# User should install PyTorch version manually
+		"scipy",
+		"geomloss>=0.2.6",
 		"torch",
 	],
 	extras_require={
-		"ot": ["geomloss"],
+		# Preserve pip install ".[ot]" for existing notebooks.
+		"ot": [],
 		"dev": [
 			"jupyter",
 			"pytest",

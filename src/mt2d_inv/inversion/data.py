@@ -128,13 +128,6 @@ class InversionDataMixin:
         else:
             raise ValueError(f"Invalid shift_stations: '{shift_stations}'.")
 
-        # Initial record (may be updated later from non-unity factors if a full fixed array is used)
-        self.shift_mask = shift_mask.clone()
-        self.shift_station_ids = torch.where(shift_mask)[0].cpu().tolist()
-        n_shift = int(shift_mask.sum().item())
-        self.n_shift_stations = n_shift
-        self.shift_fraction_actual = float(n_shift / n_station) if n_station > 0 else 0.0
-
         self.static_shift_std = static_shift_std
         self.shift_ratio = shift_ratio
         self.shift_modes = shift_modes
@@ -176,7 +169,7 @@ class InversionDataMixin:
                     factor_t = 10.0 ** log_t
                 else:
                     # Array/sequence: user specifies the log10 multiplier at every station (length = n_station)
-                    log_t = torch.as_tensor(val, device=self.device, dtype=torch.float64).reshape(1, n_station)
+                    log_t = torch.as_tensor(val, device=self.device, dtype=torch.float64).reshape(1, -1)
                     if log_t.shape[1] != n_station:
                         raise ValueError(
                             f"static_shift_log[{mode}] length must equal the number of stations ({n_station}), "
@@ -228,27 +221,25 @@ class InversionDataMixin:
             delta = noise_level * Zabs
             delta_base = noise_level * Zabs_base
 
-            # --- 1. Noise for Z_obs (scales with static shift) ---
             if noise_type == "student_t":
-                scale = delta * np.sqrt((student_t_df - 2) / student_t_df)
-                dist = torch.distributions.StudentT(df=student_t_df, loc=0.0, scale=scale)
-                noise_real_obs = dist.sample(Z.real.shape).to(self.device, dtype=torch.float64)
-                noise_imag_obs = dist.sample(Z.imag.shape).to(self.device, dtype=torch.float64)
+                # Draw one unit-variance deviate per component and survey point.
+                # A matrix-valued distribution scale would add batch dimensions
+                # to sample_shape and reject points with zero noise.
+                dist = torch.distributions.StudentT(
+                    df=delta.new_tensor(student_t_df),
+                    scale=np.sqrt((student_t_df - 2) / student_t_df),
+                )
+                noise_real_obs = dist.sample(delta.shape) * delta
+                noise_imag_obs = dist.sample(delta.shape) * delta
+                noise_real_base = dist.sample(delta_base.shape) * delta_base
+                noise_imag_base = dist.sample(delta_base.shape) * delta_base
             else:
                 noise_real_obs = torch.randn_like(Z.real) * delta
                 noise_imag_obs = torch.randn_like(Z.imag) * delta
-
-            # --- 2. Noise for Z_obs_no_shift (from the unshifted model only) ---
-            if noise_type == "student_t":
-                scale_base = delta_base * np.sqrt((student_t_df - 2) / student_t_df)
-                dist_base = torch.distributions.StudentT(df=student_t_df, loc=0.0, scale=scale_base)
-                noise_real_base = dist_base.sample(Z_base.real.shape).to(self.device, dtype=torch.float64)
-                noise_imag_base = dist_base.sample(Z_base.imag.shape).to(self.device, dtype=torch.float64)
-            else:
                 noise_real_base = torch.randn_like(Z_base.real) * delta_base
                 noise_imag_base = torch.randn_like(Z_base.imag) * delta_base
 
-            # --- 3. Add noise ---
+            # Add noise to the shifted and unshifted impedances separately.
             Z_obs_no_shift = torch.complex(
                 Z_base.real + noise_real_base,
                 Z_base.imag + noise_imag_base
@@ -292,13 +283,11 @@ class InversionDataMixin:
             self.data_std[f"delta_z{mode}_imag"] = delta
             self.data_std[f"Z{mode}"] = Z_obs
 
-        # Correct "affected stations" from the applied factors (especially useful for a full fixed array)
-        if actual_affected.any():
-            self.shift_mask = actual_affected.clone()
-            self.shift_station_ids = torch.where(actual_affected)[0].cpu().tolist()
-            n_act = int(actual_affected.sum().item())
-            self.n_shift_stations = n_act
-            self.shift_fraction_actual = float(n_act / n_station) if n_station > 0 else 0.0
+        # Report applied shifts, even when all selected factors equal one.
+        self.shift_mask = actual_affected
+        self.shift_station_ids = torch.where(actual_affected)[0].cpu().tolist()
+        self.n_shift_stations = len(self.shift_station_ids)
+        self.shift_fraction_actual = self.n_shift_stations / n_station if n_station else 0.0
 
         self.obs_data = obs_data
         # First, propagate errors to obtain per-point noise std
