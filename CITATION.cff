@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: "Please cite MTinv_OT and record the release or Git commit used in your experiment."
+type: software
+title: MTinv_OT
+authors:
+  - family-names: Liu
+    given-names: Xinran
+  - family-names: Chen
+    given-names: Xuanzhang
+  - family-names: Yang
+    given-names: Bo
+  - family-names: Tang
+    given-names: Ziyu
+repository-code: "https://github.com/MTinv-OT/MTinv_OT"
+doi: "10.5281/zenodo.22636468"
+license: MIT
